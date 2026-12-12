@@ -1,0 +1,1456 @@
+================================================================================
+File Explorer 插件开发指南（FEP / NFEP）
+适用版本：26H2Beta10.30 及以后（插件 API 与 10.17 完全一致）
+最后更新：2026-12-13
+================================================================================
+
+关于版本：10.17 到 10.30 之间主包加了压缩加密、网络位置、SQLite 编辑器、
+内置播放器、自研 3D 预览等一批功能，但插件接口（FEPlugin / FEPluginContext /
+FtjaoPluginContext）一个方法都没增删，10.17 编译出来的 .fep 可以直接在 10.30
+加载。宿主侧的变化与它们对插件的影响集中写在第 16 章。
+
+这份文档写给想给 File Explorer（下面简称 FE）写插件的人。假定你只会一点点 Java
+或 Kotlin，也假定你没写过 Android 应用——从建文件夹到插件出现在手机上都写全了，
+按顺序照抄命令即可。看不懂的地方先照着做，做完再回头读原理。
+【先选路线，别从第 1 章硬啃】
+
+  · 只会一点 JavaScript、想十分钟做出能用的插件 → 直接跳第 15 章「Ultraf 脚本插件」。
+    不用装 JDK，不用 javac，不用 d8，写一个 main.js，用 pack.py 打成 .fep。
+  · 要访问 Java 对象、要带第三方 jar、要把菜单侧栏主页全挂满 → 走 DEX 路线，
+    从第 2 章按顺序读。
+
+  两条路线产出的都是 .fep，都交给 Yesterday 加载器，用户装法完全一样。
+  唯一区别是包里放的是 main.js 还是 plugin.dex。
+
+
+--------------------------------------------------------------------------------
+第 0 章  先搞清楚你在做什么
+--------------------------------------------------------------------------------
+
+FE 的插件不是 APK，不能双击安装，也不需要签名。它就是一个文件：
+
+    xxx.fep    给 Yesterday 加载器用（轻量、默认启用）
+    xxx.nfep   给 Ftjao 加载器用（重型、需要手动打开开关并逐个确认）
+
+这个文件里装三样东西：一份清单（manifest.fep）、一段编译好的代码（plugin.dex）、
+可选的一张图标。FE 启动时扫一个固定目录，读到 .fep / .nfep 就按后缀分给对应的
+加载器，加载器读清单、校验、把 dex 装进自己的进程、找到入口类、调用 onLoad。
+
+插件能做的事被限制在 FE 主动开放的那一套接口里（FEPlugin / FEPluginContext）。
+接口之外，插件拿不到 FE 的界面、状态、内部类。
+
+一句话总结开发流程：
+
+    写 Java 源文件  →  javac 编译  →  d8 转成 dex  →  python 打包成 .fep
+    →  复制到手机插件目录  →  FE 里点「插件管理 → 重新扫描」  →  看到它
+
+
+--------------------------------------------------------------------------------
+第 1 章  两种格式、两个加载器：怎么选
+--------------------------------------------------------------------------------
+
+  ┌──────────────┬───────────────────────────┬──────────────────────────────┐
+  │              │ .fep（Yesterday）          │ .nfep（Ftjao）                │
+  ├──────────────┼───────────────────────────┼──────────────────────────────┤
+  │ 定位          │ 初代轻量规范                │ 新版增强规范，"n" = New       │
+  │ 默认状态      │ 默认启用，装上就生效         │ 默认不加载                    │
+  │ 开启条件      │ 无                          │ 设置里打开「允许 Ftjao 高风险  │
+  │              │                             │ 插件」，且每个插件单独确认      │
+  │ 允许的能力    │ 9 项（见第 5 章）            │ 9 项 + 4 项高危能力            │
+  │ 能否拿 BlockApi│ 不能                        │ 能（但主包实现恒为 null）      │
+  │ 能否跑 root   │ 不能                        │ 能（runRootCommand）          │
+  │ 崩溃影响      │ 只禁用自己                   │ 全部 .nfep 一起下线，.fep 不受 │
+  │ 适合          │ 菜单、侧栏、主页卡片、小工具   │ 大插件、可能出事的操作         │
+  └──────────────┴───────────────────────────┴──────────────────────────────┘
+
+除非你确实需要 root / 外部命令 / 长任务，否则一律写 .fep。写 .fep 的人多，
+用户装起来也省事：复制进去就生效，不用去设置里开高危开关。
+
+关于「两者只是后缀不同」的说法：不准确。后缀决定走哪个加载器，而两个加载器对
+清单的校验规则不同——同样的清单内容，改名成 .fep 可能直接被拒绝（比如声明了
+root_shell），改成 .nfep 才会被接受。所以先定能力和加载器，再写清单。
+  Yesterday 内部还有第二种运行模式：Ultraf（脚本）
+
+  它不是一个新加载器，也没有新后缀——依旧是 .fep，只在清单里多写一行
+  runtime = ultraf。写不写这一行，决定 Yesterday 是去装 plugin.dex 还是跑 main.js。
+
+  ┌──────────────┬──────────────────────────────┬─────────────────────────────┐
+  │              │ Ultraf（runtime = ultraf）    │ DEX（默认，什么都不写）      │
+  ├──────────────┼──────────────────────────────┼─────────────────────────────┤
+  │ 包内逻辑      │ main.js（UTF-8 文本）         │ plugin.dex（编译产物）       │
+  │ 开发环境      │ 任意文本编辑器                │ JDK + Android SDK + d8      │
+  │ 要学的东西    │ JavaScript + 本文第 15 章     │ Java/Kotlin + Android 接口   │
+  │ 启动开销      │ 低（解析脚本，毫秒级）         │ 低（DexClassLoader 装载）    │
+  │ 能用的 API    │ Yesterday 的子集（15.3 表）   │ 完整 FEPluginContext        │
+  │ 第三方库      │ 不能带 jar / dex              │ 能（一起交给 d8）            │
+  │ 出错表现      │ 只停这个脚本，钩子全部撤销     │ 只禁用自己                   │
+  │ 高危能力      │ 一样禁止（root / 裸块都不行）  │ 一样禁止                     │
+  │ 适合          │ 小工具、批量处理、验证想法     │ 正式插件、复杂逻辑            │
+  └──────────────┴──────────────────────────────┴─────────────────────────────┘
+
+  一句话：先想清楚逻辑要不要碰 Java 对象。不碰就写 Ultraf，省掉整套工具链；
+  要碰就直接写 DEX，别在脚本里硬凑。完整章节见第 15 章。
+
+
+--------------------------------------------------------------------------------
+第 2 章  五分钟做出第一个插件（一步一步抄）
+--------------------------------------------------------------------------------
+
+下面全部以 Linux / macOS 为例，Windows 把路径分隔符换一下、命令本体不变。
+需要准备的东西：
+
+  1. JDK（要 javac 和 java），JDK 11 以上都行；本机验证用的是 JDK 17。
+  2. Android SDK 的 build-tools（要里面的 d8）。版本 30 以上都行。
+  3. Python 3（打包用，脚本在第 3 章，几十行）。
+  4. FE 的源码（编译插件时需要主包的类做「参照物」）。只是编译时用，插件本身
+     不包含任何主包代码。
+
+  环境变量示例（照抄，路径换成你自己的）：
+
+      export ANDROID_SDK=/home/user/android-sdk
+      export FE_SRC=/home/user/FileExplorer
+      export PATH=$JAVA_HOME/bin:$PATH        # 确保能直接调用 javac
+
+  FE_SRC 里必须已经跑过一次编译，存在这个目录：
+
+      $FE_SRC/app/build/tmp/kotlin-classes/release
+
+  没有就进 FE_SRC 跑一次（不打包，只编译，1~2 分钟）：
+
+      ./gradlew :app:compileReleaseKotlin
+
+  如果你是直接拿现成 APK 的用户、没有源码：那就只能写纯逻辑插件，不能编译。
+  本指南默认你有源码。
+
+----------------------------------------------------------------------
+2.1  建目录
+----------------------------------------------------------------------
+
+  mkdir -p myplugin/src/com/example/hello
+  cd myplugin
+
+最终结构：
+
+  myplugin/
+    manifest.fep
+    src/com/example/hello/FEPlugin.java
+    pack.py
+    build.sh
+
+----------------------------------------------------------------------
+2.2  写 manifest.fep
+----------------------------------------------------------------------
+
+文件名必须正好是 manifest.fep，内容是纯文本 key = value，# 开头是注释。
+
+  id = com.example.hello
+  name = 你好插件
+  version = 1.0.0
+  min_fe_version = 26H2Beta10.13
+  author = 你的名字
+  license = MIT
+  description = 最小插件，加载时弹一个窗。
+  ftjao_required = false
+  capabilities = menu_hook
+
+逐字段解释见第 4 章。这里只要注意两件事：
+
+  · id 必须是小写反向域名，只能用小写字母、数字、下划线，段之间用点。
+    com.example.hello ✔    com.Example.Hello ✘    hello ✘
+  · id 同时决定入口类名。id = com.example.hello，则入口类必须是
+    com.example.hello.FEPlugin（包名 com.example.hello，类名 FEPlugin）。
+
+----------------------------------------------------------------------
+2.3  写代码
+----------------------------------------------------------------------
+
+文件 myplugin/src/com/example/hello/FEPlugin.java，一字不改地抄：
+
+  package com.example.hello;
+
+  import com.explorer.apk.core.FileEntry;
+  import com.explorer.apk.core.plugin.ContextMenu;
+  import com.explorer.apk.core.plugin.FEPluginContext;
+  import kotlin.Unit;
+
+  public final class FEPlugin implements com.explorer.apk.core.plugin.FEPlugin {
+
+      private FEPluginContext ctx;
+
+      @Override
+      public boolean onLoad(FEPluginContext context) {
+          this.ctx = context;
+          context.log("你好插件：onLoad");
+          context.showDialog("插件已加载", "你好，世界。");
+          return true;
+      }
+
+      @Override
+      public void onUnload() {
+          ctx = null;
+      }
+
+      @Override
+      public void onDestroy() {
+      }
+  }
+
+三个必须记住的点：
+
+  (1) 类名就叫 FEPlugin，全小写以外的部分一个字母都不能差。因为加载器先找
+      「<id>.FEPlugin」，找不到才找「FEPlugin」。类名是 FEPlugin 而接口也叫
+      FEPlugin，所以在 implements 那里要写全限定名，别 import 接口。
+  (2) 必须有一个 public 的无参构造函数。上面没写构造函数，Java 默认给一个。
+  (3) onLoad 返回 true 才算加载成功；返回 false，或者抛异常，插件会被标记为
+      加载失败，钩子一个都不会生效。
+
+----------------------------------------------------------------------
+2.4  编译成 class
+----------------------------------------------------------------------
+
+  BT=$(ls -d "$ANDROID_SDK"/build-tools/* | sort -V | tail -1)
+  ANDROID_JAR=$(ls "$ANDROID_SDK"/platforms/android-*/android.jar | sort -V | tail -1)
+  KOTLIN_STDLIB=$(find ~/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib \
+      -name 'kotlin-stdlib-*.jar' | sort -V | tail -1)
+
+  javac -encoding UTF-8 -source 11 -target 11 \
+    -classpath "$ANDROID_JAR:$KOTLIN_STDLIB:$FE_SRC/app/build/tmp/kotlin-classes/release" \
+    -d out $(find src -name '*.java')
+
+三个 classpath 各管什么：
+
+  android.jar            提供 android.* 和 java.* 的签名（插件里可能用到 Uri 等）
+  kotlin-stdlib-*.jar    提供 kotlin.Unit、kotlin.jvm.functions.*（Kotlin 编译的
+                         接口用这些类型，Java 里照样得能看见）
+  主包编译产物            提供 FEPlugin / FEPluginContext / FileEntry / ContextMenu
+
+编译通过后 out/ 里有：
+  out/com/example/hello/FEPlugin.class
+  out/com/example/hello/FEPlugin$1.class        ← 你在 registerFileLongClickHook 里
+  out/com/example/hello/FEPlugin$2.class           写的 lambda 会变成独立 class
+
+----------------------------------------------------------------------
+2.5  class 转 dex
+----------------------------------------------------------------------
+
+Android 只认 dex。用 build-tools 里的 d8：
+
+  "$BT/d8" --release --min-api 26 --lib "$ANDROID_JAR" \
+    --output out $(find out -name '*.class')
+  mv out/classes.dex out/plugin.dex
+
+参数说明：
+
+  --release        打开优化，输出小一点
+  --min-api 26     和 FE 的 minSdk 保持一致
+  --lib            只当参照，不会被打进 dex；不给会报缺 android 类
+  --output out     产物落在 out/classes.dex
+  后面的 class    只把插件自己的 class 当输入，主包的类不会被打包
+
+产物大小参考：上面那个 hello 插件，plugin.dex 约 1 KB 出头。
+
+----------------------------------------------------------------------
+2.6  打包成 .fep
+----------------------------------------------------------------------
+
+把第 3 章的 pack.py 存到 myplugin/pack.py，然后：
+
+  python3 pack.py 你好插件.fep manifest.fep out/plugin.dex
+
+看到「已写出 你好插件.fep，2 个条目，N 字节」就成功了。想检查包内容：
+
+  python3 pack.py --unpack 你好插件.fep /tmp/check
+  ls -l /tmp/check
+
+应该看到 manifest.fep 和 plugin.dex 两个文件。
+
+----------------------------------------------------------------------
+2.7  装到手机上
+----------------------------------------------------------------------
+
+插件目录是固定的：
+
+  /sdcard/Android/media/com.explorer.apk/plugins
+  等价于 /storage/emulated/0/Android/media/com.explorer.apk/plugins
+
+三种办法，任选：
+
+  A. adb（推荐，能直接看到结果）
+       adb push 你好插件.fep /sdcard/Android/media/com.explorer.apk/plugins/
+       adb shell ls -l /sdcard/Android/media/com.explorer.apk/plugins/
+
+  B. 用 FE 自己复制
+       把 .fep 先放进 Download，在 FE 里长按 → 复制 → 进上面那个目录 → 粘贴。
+       目录不存在就新建：Android/media/com.explorer.apk/plugins
+
+  C. 手机自带文件管理器（部分机型看不到 Android/data 和 Android/media，
+     那就走 A 或 B）
+
+  D. FE 自带的导入（26H2Beta10.14 起）
+       把 .fep 放进 Download，进 插件管理 →「导入插件包…」→ 选文件 → 自动复制
+       到插件目录并重新扫描。别用系统的「打开方式」去挑 FE——FE 自己注册了
+       OPEN_DOCUMENT，会把自己当成调用方再拉一遍选择器。
+
+----------------------------------------------------------------------
+2.8  让它加载
+----------------------------------------------------------------------
+
+FE 只在两个时机扫描插件目录：
+
+  · 应用启动时（新进程第一次初始化）
+  · 你点「插件管理 → 右上角刷新按钮」
+
+所以复制完文件，去：右上角三个点 →「插件管理」→ 点顶部刷新（循环箭头），
+列表里就会出现「你好插件」，加载器标「Yesterday」，状态「已加载」。
+同时屏幕上弹出「插件已加载 / 你好，世界。」——这就是插件在跑。
+
+如果没弹窗，看第 11 章排错。
+
+
+--------------------------------------------------------------------------------
+第 3 章  插件包格式（逐字节）
+--------------------------------------------------------------------------------
+
+3.1  结构
+
+  所有整数都是大端（big-endian）。
+
+  offset  size   内容
+  0       4      magic，固定 ASCII "FEPK"
+  4       2      容器版本，当前必须是 1
+  6       2      条目数量 N（1 ≤ N ≤ 64）
+  8       ...    紧接着 N 个条目，每个条目：
+
+                   2 字节   条目名字节长度 L（1 ≤ L ≤ 256）
+                   L 字节   条目名，UTF-8；不能含 / 、\ 、..
+                   4 字节   数据长度 S（0 ≤ S ≤ 32 MB）
+                   S 字节   数据
+
+  整个文件不得超过 64 MB。
+
+3.2  条目名约定
+
+  manifest.fep    必需。清单。
+  plugin.dex      插件逻辑。也接受 classes.dex 这个名字。
+  icon.png        可选，插件图标（当前版本的插件管理页还没读它，留着以后用）。
+  其它名字        随便放，加载器不认，但可以用 pack.py --unpack 取出来。
+
+  条目名不能带路径。想要子目录资源只能拍平成 a_b.png 这种名字。
+
+3.3  pack.py 完整源码（照抄）
+
+  #!/usr/bin/env python3
+  # -*- coding: utf-8 -*-
+  import struct, sys
+  from pathlib import Path
+
+  MAGIC = b"FEPK"
+  VERSION = 1
+  MAX_ENTRY = 32 * 1024 * 1024
+
+  def pack(target, files):
+      names = [f.name for f in files]
+      if "manifest.fep" not in names:
+          raise SystemExit("必须包含 manifest.fep")
+      out = bytearray(MAGIC)
+      out += struct.pack(">HH", VERSION, len(files))
+      for path in files:
+          name = path.name.encode("utf-8")
+          data = path.read_bytes()
+          if len(data) > MAX_ENTRY:
+              raise SystemExit("条目 %s 超过 32 MB" % path.name)
+          out += struct.pack(">H", len(name)) + name
+          out += struct.pack(">I", len(data)) + data
+      target.write_bytes(out)
+      print("已写出 %s，%d 个条目，%d 字节" % (target, len(files), len(out)))
+
+  def unpack(source, target_dir):
+      raw = source.read_bytes()
+      if raw[:4] != MAGIC:
+          raise SystemExit("不是 FEPK 容器")
+      version, count = struct.unpack(">HH", raw[4:8])
+      offset = 8
+      target_dir.mkdir(parents=True, exist_ok=True)
+      for _ in range(count):
+          (n,) = struct.unpack(">H", raw[offset:offset+2]); offset += 2
+          name = raw[offset:offset+n].decode("utf-8");        offset += n
+          (s,) = struct.unpack(">I", raw[offset:offset+4]);   offset += 4
+          (target_dir / name).write_bytes(raw[offset:offset+s])
+          offset += s
+          print("解出 %s（%d 字节）" % (name, s))
+
+  if __name__ == "__main__":
+      if len(sys.argv) < 3:
+          raise SystemExit(__doc__ or "usage")
+      if sys.argv[1] == "--unpack":
+          unpack(Path(sys.argv[2]), Path(sys.argv[3]))
+      else:
+          pack(Path(sys.argv[1]), [Path(p) for p in sys.argv[2:]])
+
+  （仓库里 samples/plugin-dialog/pack.py 是带完整注释的版本，功能一致。）
+
+3.4  为什么不用 zip
+
+  不是不能，而是没必要：zip 要处理 central directory、压缩方式、文件名编码三套
+  规则，自定义容器二十行代码就能读写，出错时也能一眼看出是第几个条目坏了。
+  代价是它和 apktool、MT 管理器都不通用——想看内容就用 pack.py --unpack。
+
+
+--------------------------------------------------------------------------------
+第 4 章  manifest.fep 全字段
+--------------------------------------------------------------------------------
+
+格式规则：
+
+  · 一行一个 key = value，等号左右空格会被去掉。
+  · 空行忽略；# 开头的整行是注释。行内不支持注释。
+  · key 大小写不敏感（内部统一转小写）。
+  · 未知 key 直接忽略（方便以后加字段，老加载器不会因为新字段翻脸）。
+  · 值不要加引号，引号会被当成内容的一部分。
+
+  ┌────────────────┬──────┬──────────────────────────────────────────────┐
+  │ 字段            │ 必填 │ 说明                                          │
+  ├────────────────┼──────┼──────────────────────────────────────────────┤
+  │ id             │ 是   │ 唯一标识，反向域名，小写。                     │
+  │                │      │ 正则：^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$        │
+  │                │      │ 同时决定入口类：<id>.FEPlugin                  │
+  │ name           │ 是   │ 显示名，中文随便写                             │
+  │ version        │ 是   │ 插件自己的版本号，字符串，建议 1.0.0           │
+  │ min_fe_version │ 是   │ 要求的最低 FE 版本，如 26H2Beta10.13           │
+  │ author         │ 否   │ 作者                                           │
+  │ license        │ 否   │ 许可证，插件作者自选，不要求开源                │
+  │ description    │ 否   │ 一句话介绍，插件管理页会显示（建议 ≤ 60 字）    │
+  │ ftjao_required │ 否   │ true / false，默认 false                       │
+  │ runtime        │ 否   │ dex / ultraf，默认 dex，见 4.3                  │
+  │ capabilities   │ 否   │ 逗号分隔的能力名，见第 5 章；不写等于什么都不申请│
+  └────────────────┴──────┴──────────────────────────────────────────────┘
+
+4.1  min_fe_version 怎么比
+
+  只认这三种形状（正则 ^(\d{2})H([12])(?:Beta(\d+(?:\.\d+)?))?$）：
+
+      26H2                  = 26 年下半年，任意 Beta
+      26H2Beta10            = 26H2 的第 10 个 Beta（含 10.x）
+      26H2Beta10.13         = 精确到小版本
+
+  比较顺序：年 → 半年 → Beta 号，Beta 号按数字比（10.9 < 10.13，不是字符串比）。
+  写错形状（比如 1.0、v26H2、26H2beta10）会被当成不兼容，插件直接跳过。
+
+  建议：新插件写你现在开发用的版本号，别写未来版本；写低了只是允许老版本加载，
+  但老版本可能没有你要的新 API，运行时会 NoSuchMethodError。
+
+4.2  ftjao_required
+
+  · .nfep 里写 true 或 false 都行，没有限制。
+  · .fep 里写 true 会直接失败：「.fep 不允许声明 ftjao_required=true」。
+    这条是防止有人把重型插件改名成 .fep 来绕过高危开关。
+
+4.3  runtime（dex / ultraf）
+
+  只在 .fep 里有意义，决定 Yesterday 用哪种方式跑包里的逻辑。
+
+      不写             → dex，按第 2 章那套找 plugin.dex、找 <id>.FEPlugin
+      runtime = dex    → 同上，显式写出来只是让清单更好读
+      runtime = ultraf → 走 Ultraf 脚本子模式，读包里的 main.js，不碰 plugin.dex
+
+  校验规则：
+
+  · 取值只认 dex 和 ultraf，大小写不敏感，写别的直接失败。
+  · runtime = ultraf 写在 .nfep 里会失败：Ultraf 是 Yesterday 的子模式，
+    Ftjao 不提供这种运行方式。
+  · runtime = ultraf 的包必须含 main.js，缺了失败（报「Ultraf 插件包缺少 main.js」）。
+  · runtime = ultraf 的包里同时有 plugin.dex 时，加载器不看它，只在日志里记一行
+    「已忽略 plugin.dex」。不报错——多塞一个文件不该让整包挂掉。
+  · runtime = ultraf 不改变能力校验：capabilities 仍按第 5 章的 Yesterday 白名单判，
+    写 root_shell 照样被拒。
+  · 不写 runtime 的历史插件行为完全不变，这是硬约束：新增字段不能弄坏老包。
+
+  完整示例见第 15 章。
+
+4.4  清单校验失败对照表
+
+  ┌───────────────────────────────────────────────┬──────────────────────────┐
+  │ 报错                                           │ 原因                      │
+  ├───────────────────────────────────────────────┼──────────────────────────┤
+  │ 第 N 行不是 key = value 形式                    │ 少了等号，或 key 为空      │
+  │ 缺少字段 id / name / version / min_fe_version   │ 对应字段没写或值为空       │
+  │ id 必须是反向域名格式，当前为 xxx                │ 有大写、有连字符、没有点    │
+  │ 未知能力：xxx                                   │ capabilities 里拼错了      │
+  │ .fep 不允许声明 ftjao_required=true             │ 见 4.2                    │
+  │ Yesterday 加载器不允许分配高危能力：xxx          │ .fep 里写了高危能力        │
+  │ 需要 FE 26H2Beta10.13 或更高版本，当前为 …       │ min_fe_version 写高了      │
+  │ 插件 ID 与已加载插件重复：xxx                    │ 同目录两个包用了同一个 id   │
+  │ runtime 取值非法：xxx（只支持 dex / ultraf）   │ 拼错，或写了 ufep 之类       │
+  │ runtime=ultraf 只能用于 .fep                  │ 在 .nfep 里写了脚本模式      │
+  │ Ultraf 插件包缺少 main.js                     │ 写了 runtime=ultraf 但没打脚本│
+  │ main.js 超过 1 MB                             │ 单文件体积上限，见 15.6      │
+  └───────────────────────────────────────────────┴──────────────────────────┘
+
+  注意：一个插件失败不会影响别的插件，插件管理页里会单独显示它和失败原因。
+
+
+--------------------------------------------------------------------------------
+第 5 章  能力（capabilities）
+--------------------------------------------------------------------------------
+
+能力是「声明你要用哪类接口」。当前版本的行为要说清楚：能力清单主要用于
+加载器准入判断（.fep 不许声明高危能力、.nfep 逐个确认），不是逐方法的运行时开关。
+也就是说，你声明了 menu_hook 并不代表 registerFileLongClickHook 才能调用；反过来
+声明了也不等于一定会被调用。真正的边界靠加载器类型 + 用户的高危开关 + 你的自觉。
+
+  Yesterday（.fep 可用，共 9 项）
+  ┌────────────────┬──────────────────────────────────────────────────┐
+  │ file_select    │ 用 openFileSelector 拉起主包的文件选择器            │
+  │ menu_hook      │ 往文件长按 / 右键菜单追加条目                       │
+  │ sidebar_hook   │ 往侧边栏追加一项                                   │
+  │ home_card      │ 往主页追加卡片                                     │
+  │ setting_page   │ 往设置页追加一页纯文本                              │
+  │ shizuku_query  │ 查询 Shizuku 状态（只查，不执行）                   │
+  │ event_bus      │ 订阅事件总线                                       │
+  │ hash           │ 用 calculateHash 算文件摘要                        │
+  │ mime           │ 用 getMime 取 MIME                                 │
+  └────────────────┴──────────────────────────────────────────────────┘
+
+  Ftjao 额外（只能写在 .nfep 里，共 4 项）
+  ┌──────────────────────┬──────────────────────────────────────────────┐
+  │ block_raw_access     │ 申请裸块设备通道（getRawBlockAccess）          │
+  │ root_shell           │ runRootCommand 执行 root 命令                 │
+  │ external_command     │ 调用外部命令（如 Termux 侧工具）               │
+  │ long_running_stream  │ 长时间流式任务                                │
+  └──────────────────────┴──────────────────────────────────────────────┘
+
+  拼写必须完全一致，全部小写，逗号分隔，逗号后面可以有空格：
+
+      capabilities = menu_hook, event_bus
+
+  一个都不申请就留空或者整行删掉。空着不会报错。
+  关于 Ultraf 脚本模式的能力
+
+  runtime = ultraf 的 .fep 不另开一套能力名，照抄上面那张 Yesterday 表即可。
+  高危四项（block_raw_access / root_shell / external_command /
+  long_running_stream）对脚本模式同样在清单阶段就被拒绝：校验发生在 manifest
+  解析里，早于 QuickJS 引擎创建，脚本没有机会申请。
+
+  脚本能调到的接口只是 Yesterday 的子集（见 15.3），子集之外的东西——包括
+  getInputStream / getOutputStream 这类需要自己管流的接口——没有暴露给 JS。
+  需要流式读写、需要第三方 jar、需要多线程，请改用 DEX 模式。
+
+
+--------------------------------------------------------------------------------
+第 6 章  FEPlugin 生命周期
+--------------------------------------------------------------------------------
+
+  public interface FEPlugin {
+      boolean onLoad(FEPluginContext ctx);
+      void onUnload();
+      void onDestroy();
+  }
+
+6.1  onLoad(ctx)
+
+  · 时机：.fep 在扫描到就立刻调用；.nfep 在用户点「仍要加载」之后调用。
+  · 返回 false：标记为加载失败（enabled=false），之后不会再有任何回调。
+    你可以返回 false 表示「环境不满足」，比如依赖的目录不存在。
+  · 抛异常：同样记为失败，异常信息会显示在插件管理页的「原因」里。
+  · 在这里注册钩子（菜单、侧栏、主页、设置页、事件订阅），别在构造函数里做，
+    构造函数拿不到 ctx。
+
+6.2  onUnload()
+
+  · 时机：用户在插件管理页关掉插件；Ftjao 总开关被关；某个 .nfep 崩溃导致全部
+    .nfep 下线；重新扫描前也会先清空（此时不保证逐个回调，见下）。
+  · 你要做的：停掉自己起的线程、关掉自己开的文件流、把静态变量清空。
+    钩子本身不用你注销——主包会把这份 context 整个丢掉。
+  · 不要在这里弹窗、不要做耗时操作。
+
+6.3  onDestroy()
+
+  · 语义上是「插件被彻底移除、进程要结束了」。
+  · 现状：当前版本只有 PluginHost.shutdown() 会调用它，而主包退出时并没有调用
+    shutdown()（Android 杀进程不会给你回调）。所以把它当「可能永远不触发」看待，
+    关键清理一律放 onUnload。
+
+6.4  异常隔离规则（重要）
+
+  · .fep 的回调抛异常：只把该插件 enabled 置 false、context 清空，其它插件和主
+    流程不受影响。
+  · .nfep 的回调抛异常：`onFtjaoFault` 会把所有 .nfep 一起下线（保留 .fep）。
+    这是故意的——重型插件出问题通常意味着环境已经不可信。
+  · 所有回调都被 try/catch 包住，异常不会把 FE 弄崩，但也意味着你自己的 bug 不会
+    以崩溃的形式暴露，必须看日志（第 11 章）。
+
+
+--------------------------------------------------------------------------------
+第 7 章  FEPluginContext 完整参考
+--------------------------------------------------------------------------------
+
+这是插件能碰到的全部东西。没有 Context、没有 Activity、没有 View、没有 Toast、
+没有 SharedPreferences——想要界面只能用 showDialog，想要存数据只能自己写文件
+（用 getInputStream / getOutputStream）。
+
+7.1  属性
+
+  val pluginId: String
+      当前插件的 id（等于清单里的 id）。写日志、做 key 时用。
+
+7.2  弹窗（唯一的界面出口）
+
+  fun showDialog(title: String, message: String)
+
+  · 用途：弹一个 FE 样式的对话框，标题 + 正文 + 一个「确定」按钮。
+  · 样式：跟随 FE 当前浅色 / 深色主题，和别的系统对话框长得一样。
+  · 限制：不能自定义按钮、不能输入、不能放图片、不能异步回调结果。要交互就把
+    选项写进正文（"输入 1 继续"这种做不到——插件收不到输入）。
+  · 调用时机：任何线程都能调，主包会把它转成界面状态。但别在菜单钩子里连弹多个。
+  · 正文换行用 \n，太长会撑高对话框，建议不超过 10 行。
+
+  Java 调用：
+
+      ctx.showDialog("标题", "第一行\n第二行");
+
+  Kotlin 调用：
+
+      ctx.showDialog("标题", "第一行\n第二行")
+
+7.3  文件层
+
+  fun resolveEntry(uri: Uri): FileEntry?
+      把 content:// 之类的 URI 解析成 FileEntry。不是文件、没权限返回 null。
+      Uri 是 android.net.Uri，Java 里可以直接用 Uri.parse(...)。
+
+  fun openFileSelector()
+      让主包进入多选状态，用户随后勾选的条目会逐个通过 EVENT_FILE_SELECTED
+      派发（data 是 FileEntry）。它没有返回值，也不存在"返回一批路径"的接口，
+      所以必须先 subscribeEvent 才收得到。
+
+  fun openDirectory(path: String)
+      让主包的文件列表跳到某个目录，用户看到的就是正常的 FE 界面，全部功能可用。
+
+  fun getInputStream(entry: FileEntry): InputStream?
+  fun getOutputStream(entry: FileEntry): OutputStream?
+      按条目打开流。失败返回 null（不抛异常）。用完必须自己 close。
+      OutputStream 写入成功与否取决于底层文件系统权限，写之前最好先确认父目录可写。
+
+7.4  UI 钩子
+
+  fun registerFileLongClickHook(callback: (entry: FileEntry, menu: ContextMenu) -> Unit)
+      文件 / 文件夹长按（触屏）或右键（键鼠）时调用。你在 menu 里追加条目：
+
+          menu.add(label: String, danger: Boolean = false, onClick: () -> Unit)
+
+      danger = true 时条目显示为红色（删除这类操作才用）。
+      注意：这个回调在构建菜单时同步执行，别在里面做 IO 或弹窗；把耗时逻辑放到
+      点击回调里。点击回调也在主线程，长任务自己开线程。
+
+  fun registerSidebarItem(item: SidebarItem)
+      data class SidebarItem(id: String, label: String, path: String)
+      在侧边栏「插件」分组里加一项，点了跳到 path。path 必须真实存在，否则进去是
+      空列表。
+
+  fun registerHomeCard(card: HomeCard)
+      data class HomeCard(id: String, title: String, subtitle: String, path: String)
+      主页「插件」分组里加一行。path 为空时点击无动作。
+
+  fun registerSettingPage(page: SettingPage)
+      data class SettingPage(id: String, title: String, content: String)
+      纯文本一页。当前版本只是登记，尚未在设置界面渲染——先用 showDialog 展示信息。
+
+7.5  状态查询
+
+  fun getShizukuStatus(): Int
+      0 = 未安装 Shizuku
+      1 = 装了但没授权
+      2 = 已授权
+      常量：PluginStatus.SHIZUKU_NOT_INSTALLED / SHIZUKU_AVAILABLE_NO_PERMISSION /
+            SHIZUKU_GRANTED
+
+  fun getRootStatus(): Int
+      0 = 无 root
+      1 = 有 su 但没授权
+      2 = 已授权
+      常量：PluginStatus.ROOT_UNAVAILABLE / ROOT_AVAILABLE / ROOT_GRANTED
+
+  这些常量是 const，Java 里直接写 PluginStatus.SHIZUKU_GRANTED 会被内联成数字，
+  不依赖运行时类名，安全。
+
+7.6  事件总线
+
+  fun subscribeEvent(type: String, callback: (data: Any?) -> Unit)
+
+  事件常量（PluginEvents）：
+
+      volume_mount      "volume_mount"      数据：List<RemovableVolume>
+      volume_unmount    "volume_unmount"    数据：卷 UUID 字符串
+      file_selected     "file_selected"     数据：FileEntry
+      complete_copy     "complete_copy"     数据：Pair<FileEntry, FileEntry>（源，目标）
+      app_ready         "app_ready"         数据：null
+
+  当前版本的实际派发情况（别猜，按这个写）：
+
+      app_ready         已派发。主包扫描完插件后触发，插件可以在这里做初始化。
+      volume_mount      已派发。可移动存储列表变化时触发（含首次枚举）。
+      file_selected     已派发。用户勾选文件时触发。
+      volume_unmount    常量已定义，当前版本尚未派发（下一版接）。
+      complete_copy     常量已定义，当前版本尚未派发（下一版接）。
+
+  回调异常同样走第 6.4 的隔离规则。
+
+7.7  工具
+
+  fun calculateHash(entry: FileEntry, algorithm: String): String?
+      algorithm 传标准摘要名，建议照抄这三种写法："MD5" / "SHA-1" / "SHA-256"。
+      底层是 MessageDigest.getInstance，名字认不出来时返回 null（不抛异常）。
+      大文件会同步算完才返回，别在主线程对几百 MB 的文件调用。
+
+  fun getMime(entry: FileEntry): String
+      返回 MIME 字符串，认不出来时是 application/octet-stream。
+
+  fun log(msg: String)
+      写 logcat，tag 是 FEPlugin，同时进内存日志（插件管理页可看最近 200 条）。
+      没有独立日志文件，调试靠 logcat：
+          adb logcat -s FEPlugin
+
+7.8  Ftjao 专属（只有 .nfep 能拿到 FtjaoPluginContext）
+
+  fun getRawBlockAccess(): BlockApi?
+      主包当前实现恒返回 null。原因：主包不替插件打开块设备，避免误写。
+      要用就自己通过 Shizuku / root 拿 /dev/block/... 再自己实现 BlockApi。
+      接口长这样（你可以自己实现一份）：
+          open(devicePath: String): Boolean
+          read(offset: Long, size: Int): ByteArray?
+          write(offset: Long, data: ByteArray): Boolean
+          close()
+
+  fun runRootCommand(cmd: String): CommandResult?
+      执行 root 命令，需要清单声明 root_shell。返回：
+          CommandResult(code: Int, stdout: String, stderr: String)
+          success 属性 = code == 0
+      没有 root 或不满足条件时返回 null（不是抛异常）。
+      命令是整串交给 su -c，别拼接用户输入，注入风险由你自己负责。
+
+
+--------------------------------------------------------------------------------
+第 8 章  FileEntry 是什么
+--------------------------------------------------------------------------------
+
+  data class FileEntry(
+      val name: String,
+      val path: String,
+      val isDirectory: Boolean,
+      val size: Long,
+      val lastModified: Long,
+      val isHidden: Boolean,
+      val isReadable: Boolean,
+      val isSymlink: Boolean,
+      val kind: IconKind,
+      val typeLabel: String,
+      val isDrive: Boolean,
+      val sizeLabel: String?,
+  ) {
+      val extension: String   // 小写扩展名，没有点，没有扩展名时为空串
+  }
+
+Java 里当 getter 用：entry.getName()、entry.getPath()、entry.isDirectory()、
+entry.getSize()、entry.getExtension()。
+
+关键提醒：path 不保证是真实文件系统路径。本地文件是 /storage/... 这种；SAF 来的
+条目可能是 content:// 形式；root / Shizuku 通道来的条目也可能带特殊前缀。所以：
+
+  · 要读内容 → 用 getInputStream(entry)，别 new File(entry.getPath())
+  · 要写内容 → 用 getOutputStream(entry)
+  · 要判断是不是普通文件 → isDirectory
+  · 要展示给人看 → name + sizeLabel（没有 sizeLabel 时自己格式化 size）
+
+IconKind、RemovableVolume 这些类型也在主包里，但只有 FileEntry 和 core.plugin 包
+被 R8 保留，其它类型的名字在 release 包里会被混淆。**插件只允许引用**：
+
+  com.explorer.apk.core.FileEntry
+  com.explorer.apk.core.plugin.*        （FEPlugin / FEPluginContext / ContextMenu /
+                                          ContextMenuItem / SidebarItem / HomeCard /
+                                          SettingPage / CommandResult / BlockApi /
+                                          PluginEvents / PluginStatus /
+                                          PluginCapabilities / FtjaoPluginContext）
+
+引用别的类，debug 包里可能能跑，release 包里必然 NoSuchMethodError / 类改名。
+
+
+--------------------------------------------------------------------------------
+第 9 章  用 Kotlin 写插件
+--------------------------------------------------------------------------------
+
+Kotlin 写起来更顺，但要求本机有 kotlinc。没有的话用 Gradle 建一个空
+Android Library 工程把 kotlinc 跑起来也行，本质一样。
+
+  9.1  源码 src/com/example/hello/FEPlugin.kt
+
+      package com.example.hello
+
+      import com.explorer.apk.core.FileEntry
+      import com.explorer.apk.core.plugin.ContextMenu
+      import com.explorer.apk.core.plugin.FEPluginContext
+
+      class FEPlugin : com.explorer.apk.core.plugin.FEPlugin {
+
+          private var ctx: FEPluginContext? = null
+
+          override fun onLoad(context: FEPluginContext): Boolean {
+              ctx = context
+              context.log("你好插件：onLoad")
+              context.registerFileLongClickHook { entry, menu -> addItem(menu, entry) }
+              context.showDialog("插件已加载", "你好，世界。")
+              return true
+          }
+
+          private fun addItem(menu: ContextMenu, entry: FileEntry) {
+              menu.add("示例：看看这个文件") {
+                  ctx?.showDialog("文件信息", "${entry.name}\n${entry.path}")
+              }
+          }
+
+          override fun onUnload() {
+              ctx = null
+          }
+
+          override fun onDestroy() = Unit
+      }
+
+  9.2  编译
+
+      kotlinc src -classpath "$ANDROID_JAR:$FE_CLASSES" -d out
+
+      FE_CLASSES 指向 app/build/tmp/kotlin-classes/release。kotlinc 会自动带上
+      自己的 stdlib，不用手动加。
+
+  9.3  之后一样
+
+      d8  →  pack.py  →  复制到手机
+
+  9.4  Kotlin 的两个坑
+
+      · 类名必须叫 FEPlugin，和接口同名，所以 implements 那里写全限定名。
+      · 别用 kotlinx.coroutines。插件 dex 里没有协程库，主包也不给你它的类加载器
+        之外的依赖（父加载器能找到主包的类，但主包里没有 kotlinx-coroutines 的
+        公开依赖保证，能不能找到取决于 R8 有没有裁掉）。要异步就自己 new Thread。
+
+
+--------------------------------------------------------------------------------
+第 10 章  Ftjao（.nfep）专章
+--------------------------------------------------------------------------------
+
+10.1  什么时候值得写 .nfep
+
+  · 需要执行 root 命令（runRootCommand）
+  · 需要申请裸块设备（block_raw_access）
+  · 需要调用外部命令
+  · 大插件、可能崩、崩了也不该影响轻量插件
+
+  反过来，只是加个菜单项、查个哈希、弹个窗，写 .fep。用户不用去开高危开关，
+  你也不用每次启动都被问一遍。
+
+10.2  用户侧的三道门
+
+  1. 设置 →「插件」→「允许 Ftjao 高风险插件」（默认关）。关着的时候所有 .nfep
+     在扫描阶段就被跳过，插件管理页显示「未启用」+「设置中未允许 Ftjao 高风险
+     插件，已跳过加载」。
+  2. 打开总开关后，重新扫描，每个 .nfep 加载前弹一次「加载高风险插件？」，
+     点「仍要加载」才会调用 onLoad；点「取消」记为失败（原因：「用户拒绝了
+     Ftjao 风险确认」）。
+  3. 同一个进程里，同一个插件只问一次（确认后记在内存里）。重启 FE 会重新问。
+
+10.3  .nfep 的失败半径
+
+  · 你的 onLoad 抛异常 → 只有你自己失败。
+  · 你的钩子 / 事件回调抛异常 → 触发 onFtjaoFault，所有 .nfep 一起被 unload，
+    原因写「Ftjao 沙箱故障，已全部下线」。
+  · 所以 .nfep 里每个可能抛异常的地方都要自己 try/catch，不要指望主包兜。
+
+10.4  清单模板
+
+      id = com.example.heavy
+      name = 重型示例
+      version = 1.0.0
+      min_fe_version = 26H2Beta10.13
+      author = 你的名字
+      license = MIT
+      description = 需要 root 的示例。
+      ftjao_required = true
+      capabilities = menu_hook, root_shell, event_bus
+
+10.5  代码里怎么用 root
+
+      public boolean onLoad(FEPluginContext context) {
+          this.ctx = context;
+          if (!(context instanceof FtjaoPluginContext)) return false;   // 保险
+          FtjaoPluginContext heavy = (FtjaoPluginContext) context;
+          CommandResult r = heavy.runRootCommand("id");
+          context.log(r == null ? "root 不可用" : "root: " + r.getStdout());
+          return true;
+      }
+
+  注意 CommandResult 是 data class，Java 里是 getCode() / getStdout() / getStderr() /
+  getSuccess()。r == null 表示没拿到 root 通道。
+
+
+--------------------------------------------------------------------------------
+第 11 章  排错
+--------------------------------------------------------------------------------
+
+11.1  看哪里
+
+  · 插件管理页（右上角三个点 →「插件管理」）：名称、版本、加载器、能力、状态、
+    失败原因、错误详情。先看这里。
+  · logcat：adb logcat -s FEPlugin
+        你会看到 "pluginId: 消息" 和 "文件名: 加载失败：原因"。
+  · 插件目录是否真的存在文件：
+        adb shell ls -l /sdcard/Android/media/com.explorer.apk/plugins
+
+11.2  症状对照
+
+  ┌────────────────────────────────────┬────────────────────────────────────┐
+  │ 症状                                │ 排查顺序                            │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │ 插件管理页里根本没有这个插件          │ 后缀是不是 .fep/.nfep（大小写都行，  │
+  │                                    │ 但别是 .fep.zip）；文件在不在那个目录；│
+  │                                    │ 点过刷新没有；FE 有没有存储权限      │
+  │ 显示「加载失败」，原因：不是 FEP 包   │ 打包时 magic 写错了，重新用 pack.py │
+  │ 显示「缺少 manifest.fep」            │ 打包时漏了清单，或名字拼错           │
+  │ 显示「缺少 plugin.dex」              │ d8 产物改名前叫 classes.dex，别漏了  │
+  │                                    │ 改名这一步；或打包时传错文件         │
+  │ 显示「找不到插件入口类 xxx.FEPlugin」 │ 类名/包名和 id 不一致；或类不是 public│
+  │                                    │ 或没有无参构造函数                   │
+  │ 显示「xxx 未实现 FEPlugin 接口」      │ implements 写错，或编译时用的不是主包 │
+  │                                    │ 那份接口（重复造了个同名接口）        │
+  │ 显示「需要 FE … 或更高版本」          │ min_fe_version 写高了或格式不对      │
+  │ 状态「未启用」+「设置中未允许 Ftjao…」│ 去设置里打开高危开关                 │
+  │ 一直弹「加载高风险插件？」            │ 正常，每次进程启动问一次             │
+  │ 加载成功但菜单没多一项                │ 钩子注册在 onLoad 里吗；菜单是长按/  │
+  │                                    │ 右键才出现；插件是否 enabled          │
+  │ 弹窗没出现                          │ onLoad 返回 true 了吗；看 logcat 有没有│
+  │                                    │ 异常被吞掉（隔离规则会静默置失败）     │
+  │ 一操作就整个插件都消失                │ .nfep 回调抛异常触发了 Ftjao 故障下线  │
+  │ logcat 里 NoSuchMethodError          │ 引用了主包未保留的类，见第 8 章       │
+  │ 显示「缺少 main.js」                 │ runtime=ultraf 但包里没脚本；或忘了 │
+  │                                    │ 把 main.js 传给 pack.py             │
+  │ 显示「runtime 取值非法」             │ 值只能是 dex / ultraf               │
+  │ 脚本插件显示「缺少 plugin.dex」       │ 清单里那行 runtime = ultraf 漏了     │
+  │ 脚本报语法错误、整包失败             │ 看原因里的行号，JS 与 Java 语法不同  │
+  │ 钩子突然全没了                       │ 脚本某次回调抛异常，隔离后钩子撤销   │
+  │ 界面卡住、点什么都没反应             │ 脚本死循环 / 同步遍历大目录，见 11.4 │
+  └────────────────────────────────────┴────────────────────────────────────┘
+
+11.3  改了插件怎么生效
+
+  · 覆盖 .fep 文件 → 插件管理页点刷新（重新扫描会先清空再全部重载）。
+  · 重新扫描不会重启进程，但会重新 new 一遍插件对象，静态变量不会重置
+    （在同一个进程里）。调试时别依赖静态状态。
+  · 想彻底重来：杀掉 FE 再打开。
+11.4  Ultraf 脚本插件排错
+
+  · 第一步永远是确认清单里那行 runtime = ultraf。少了它，Yesterday 会去找
+    plugin.dex，报「缺少 plugin.dex」——这跟脚本本身一点关系都没有。
+  · 语法错误在加载阶段整包失败，原因形如
+    「main.js 第 12 行：SyntaxError: unexpected token」。改完重新打包、点刷新。
+  · main.js 第一行先 log 一句。logcat 里有这行说明引擎起来了，没有就是没加载，
+    两者排查方向完全不同。
+  · 脚本里抛异常不会崩应用，但会撤销这个插件的全部钩子（隔离规则，和 DEX 模式
+    一致）。弹窗突然不出来，先看 logcat 有没有「Ultraf 运行时异常」。
+  · 死循环、递归爆栈、同步读几十 MB 文件会拖住界面：引擎跑在独立线程，但回调
+    是同步返回的，主包只能等，杀不掉。遇到只能杀进程。所以循环必须有出口。
+  · 别用 while(true) 轮询文件变化代替事件订阅，事件总线就是干这个的。
+
+
+--------------------------------------------------------------------------------
+第 12 章  硬限制与禁止事项
+--------------------------------------------------------------------------------
+
+  12.1  技术上做不到
+
+  · 自定义界面：没有 Activity / Dialog / View。只能 showDialog(title, message)。
+  · 拿 Context：接口里没有，别想着反射主包去偷。
+  · 常驻后台服务、通知、悬浮窗：没有这套 API。
+  · 在 onLoad 里阻塞太久：扫描是在后台线程做的，但超时会拖慢启动。
+
+  12.2  会因为 R8 而失败
+
+  · 引用 FileEntry / core.plugin 之外的任何主包类。release 包里类名会被改写，
+    debug 能跑不代表 release 能跑。
+  · 依赖主包的资源 id（R.xxx），插件没有主包的 R 类。
+
+  12.3  安全与责任
+
+  · 插件 dex 直接跑在 FE 进程里，拥有 FE 的全部权限（包括所有文件访问）。
+    主包靠能力白名单 + 用户确认做准入，没有真正的沙箱。别装来路不明的插件。
+  · 插件许可证由你决定，与主包（MIT）相互独立；插件出问题由作者负责。
+  · 写 .nfep 就当作「用户已经同意承担风险」，但仍然不要做删除用户数据、
+    静默上传、改系统分区这类事。
+
+  12.4  别用的写法
+
+  · 不要在插件里写 System.exit、Runtime.halt。
+  · 不要在菜单钩子里做 IO（菜单会卡）。
+  · 不要在回调里弹多个对话框。
+  · 不要捕获 Throwable 后什么都不做——至少 ctx.log 一行。
+
+
+--------------------------------------------------------------------------------
+第 13 章  发布前检查清单
+--------------------------------------------------------------------------------
+
+  [ ] id 是反向域名，全小写，和入口类包名一致
+  [ ] 入口类叫 FEPlugin，public，有无参构造函数
+  [ ] onLoad 注册钩子，返回 true；失败路径返回 false 并 log 原因
+  [ ] onUnload 停线程、关流、清静态
+  [ ] manifest.fep 四个必填字段都在，min_fe_version 没写未来版本
+  [ ] capabilities 只写第 5 章表里的名字，.fep 里没有高危能力
+  [ ] 包用 pack.py 打的，用 --unpack 能解出 manifest.fep + plugin.dex
+  [ ] 在真机上装进插件目录，插件管理页显示「已加载」
+  [ ] 关掉插件 → 菜单项消失；再打开 → 又出现（验证钩子撤销）
+  [ ] 说明里写清依赖（要不要 root / Shizuku / 外部工具）
+  [ ] 附上源码或许可证，插件管理页里 author / license 填了
+  Ultraf 脚本插件额外检查：
+
+  [ ] manifest.fep 里有 runtime = ultraf，且没有 ftjao_required = true
+  [ ] 包里就 manifest.fep + main.js，没有多余的 plugin.dex（有也不报错，但没必要）
+  [ ] main.js 是 UTF-8、无 BOM、不超过 1 MB
+  [ ] 第一行的 log 能在 adb logcat -s FEPlugin 里看到
+  [ ] 禁用一次插件，确认菜单 / 侧栏 / 主页的项全部消失（验证 onUnload）
+  [ ] 没有同步遍历大目录、没有死循环，所有耗时操作都有条数或体积上限
+  [ ] 用 pack.py --unpack 解包，确认 main.js 完整、没有被截断
+
+
+--------------------------------------------------------------------------------
+第 14 章  FAQ
+--------------------------------------------------------------------------------
+
+Q: 一个包能不能同时是 .fep 和 .nfep？
+A: 内容一样，改后缀就行，但清单要改：.fep 里不能有高危能力和
+   ftjao_required=true。建议两个都出，用户自己选。
+
+Q: 插件能不能带自己的第三方 jar？
+A: 能。把 jar 一起交给 d8（jar 也可以作为 d8 输入）打进 plugin.dex，注意方法数
+   和体积，别超过 32 MB 单条目上限。GPL 传染性库建议避开，主包是 MIT。
+
+Q: 图标怎么放？
+A: 包里加一个 icon.png 条目即可。当前版本的插件管理页还没读它，属于预留。
+
+Q: 插件能读 FE 的设置吗？
+A: 不能。FE 的 SharedPreferences 不通过接口暴露。需要配置就自己在
+   /sdcard/Android/media/com.explorer.apk/ 下建自己的子目录写文件。
+
+Q: 为什么 .fep 每次启动都会重新加载，我关掉的插件又回来了？
+A: 当前版本的启用状态是进程内状态：.fep 加载即启用，重新扫描会全部重载。
+   .nfep 需要重新确认。要做「记住关闭状态」得等主包把状态持久化。
+
+Q: 能拿到当前选中的文件列表吗？
+A: 只有长按菜单钩子会给你单个 FileEntry（点哪个给哪个）。批量选择没有 API，
+   订阅 file_selected 能逐个拿到被勾选的条目。
+
+Q: 插件里能弹 Toast 吗？
+A: 不能。没有 Context。要提示就用 showDialog，或者 ctx.log 写日志。
+
+Q: 加载失败但原因看不懂，怎么办？
+A: 把插件管理页里的原因 + adb logcat -s FEPlugin 的输出一起看。原因字段是异常
+   的 message，很多是自己抛的（比如文件打不开），照 message 改。
+Q: 什么是 Ultraf？
+A: Yesterday 加载器内部的脚本运行模式，不是第三个加载器。清单里写
+   runtime = ultraf，包里放 main.js，加载器用 QuickJS 跑它。后缀依旧是 .fep。
+
+Q: 能不能用 .nfep 跑 Ultraf？
+A: 不能。runtime = ultraf 只对 .fep 有效，写在 .nfep 里会直接报
+   「runtime=ultraf 只能用于 .fep」。.nfep 只有 DEX 一种运行方式。
+
+Q: Ultraf 能用 root 吗？
+A: 不能。capabilities 里写 root_shell / block_raw_access 等四项高危能力，
+   在清单解析阶段就被拒绝，脚本也拿不到 runRootCommand。要跑 root 只能写
+   .nfep 并让用户开高危开关。
+
+Q: Ultraf 和 DEX 能混用吗？一个包里两种都有？
+A: 不能。runtime 只有一个值，一个包只走一条路。想让用户二选一，就发两个包。
+
+
+第 15 章  Ultraf 脚本插件开发（QuickJS）
+--------------------------------------------------------------------------------
+
+  本章写给「不想装 JDK、只想写点逻辑」的人。读完能做出一个带菜单项、能算哈希、
+  能弹窗的插件，全程只用文本编辑器和 python。
+
+15.1  三句话讲清
+
+  · Ultraf = Yesterday 的脚本子模式，产物仍是 .fep，靠清单里的 runtime = ultraf
+    识别。它不是第三个加载器，也没有 ufep 这种后缀。
+  · 逻辑写在 main.js，由主包内置的 QuickJS 执行，不经过 dex，不经过 R8。
+  · 生命周期由 Yesterday 托管：加载时建引擎、调 onLoad；禁用 / 删除时调 onUnload、
+    关引擎、丢弃所有钩子。脚本不用自己管销毁。
+
+15.2  最小可运行插件（照着做）
+
+  建一个空目录，放两个文件。
+
+  manifest.fep：
+
+      id = com.example.hello.script
+      name = 脚本示例
+      version = 1.0.0
+      min_fe_version = 26H2Beta10.17
+      author = 你的名字
+      license = MIT
+      description = Ultraf 最小示例：加载弹窗 + 菜单项算 SHA-256
+      runtime = ultraf
+      capabilities = menu_hook, hash, mime
+
+  main.js：
+
+      fe.log("脚本示例：开始加载");
+
+      fe.onFileLongClick(function (entry) {
+          fe.menu("脚本：算 SHA-256", function () {
+              var digest = entry.isDirectory ? "（文件夹不算哈希）" : fe.hash(entry, "SHA-256");
+              fe.dialog("脚本示例",
+                  "名称：" + entry.name + "\n" +
+                  "路径：" + entry.path + "\n" +
+                  "MIME：" + fe.mime(entry) + "\n" +
+                  "SHA-256：" + (digest === null ? "（不可读）" : digest));
+          });
+      });
+
+      fe.on("app_ready", function () {
+          fe.log("脚本示例：收到 app_ready");
+      });
+
+      fe.dialog("脚本已加载",
+          "「脚本示例」由 Yesterday (Ultraf) 载入。\n长按任意文件试试菜单。");
+
+  打包（FEPK 格式与 DEX 插件完全一致，pack.py 一行都不用改）：
+
+      python3 pack.py 脚本示例.fep manifest.fep main.js
+
+  装：把 脚本示例.fep 放进 /sdcard/Android/media/com.explorer.apk/plugins，
+  插件管理页点刷新。加载器那一栏会显示 Yesterday (Ultraf)，旁边带「脚本」标记。
+
+15.3  脚本能用的 API（Yesterday 子集）
+
+  ┌───────────────────────────────┬──────────────────────────────┬──────────────┐
+  │ JS 写法                        │ 对应 DEX 侧接口               │ 需要能力      │
+  ├───────────────────────────────┼──────────────────────────────┼──────────────┤
+  │ fe.pluginId                    │ FEPluginContext.pluginId     │ 无           │
+  │ fe.log(msg)                    │ log(String)                  │ 无           │
+  │ fe.dialog(title, message)      │ showDialog(title, message)   │ 无           │
+  │ fe.mime(entry)                 │ getMime(FileEntry)           │ mime         │
+  │ fe.hash(entry, "SHA-256")      │ calculateHash(entry, alg)    │ hash         │
+  │ fe.shizukuStatus()             │ getShizukuStatus()           │ shizuku_query│
+  │ fe.rootStatus()                │ getRootStatus()              │ 无           │
+  │ fe.openDirectory(path)         │ openDirectory(String)        │ 无           │
+  │ fe.openFileSelector()          │ openFileSelector()           │ file_select  │
+  │ fe.onFileLongClick(cb)         │ registerFileLongClickHook    │ menu_hook    │
+  │ fe.menu(label, cb)             │ ContextMenu.add(label, cb)   │ 跟随上面      │
+  │ fe.sidebar({...})              │ registerSidebarItem          │ sidebar_hook │
+  │ fe.homeCard({...})             │ registerHomeCard             │ home_card    │
+  │ fe.settingPage({...})          │ registerSettingPage          │ setting_page │
+  │ fe.on(eventType, cb)           │ subscribeEvent               │ event_bus    │
+  └───────────────────────────────┴──────────────────────────────┴──────────────┘
+
+  entry 上只有这几个只读属性，和 DEX 侧的 FileEntry 一一对应：
+
+      entry.name         名称
+      entry.path         绝对路径
+      entry.isDirectory  是否文件夹
+      entry.size         字节数
+      entry.lastModified 毫秒时间戳
+      entry.isReadable   是否可读
+
+  没有暴露的：getInputStream / getOutputStream / resolveEntry /
+  getRawBlockAccess / runRootCommand。要这些就写 DEX。
+
+  fe.menu 只能在 fe.onFileLongClick 的回调里调用，因为菜单对象只在那一刻存在。
+  留到下次用会得到「菜单已关闭」。
+
+15.4  事件名
+
+      app_ready        主包初始化完成，参数 null
+      volume_mount     存储挂载，参数是对象，含 name / uuid / path
+      volume_unmount   目前只有常量，主包还没派发
+      file_selected    文件选择器里勾选条目，参数是 entry
+      complete_copy    目前只有常量，主包还没派发
+
+  订阅一个不会被派发的事件不报错，只是永远等不到。别指望它。
+
+15.5  生命周期
+
+      onLoad      引擎创建 → 执行 main.js → 钩子生效
+                  返回 true 才算加载成功；脚本抛异常 = 加载失败，整包禁用
+      onUnload    禁用 / 删除 / 重新扫描时调用 → 钩子全部撤销 → 引擎关闭
+      onDestroy   进程结束前调用（不保证一定执行）
+
+  脚本里不需要写 onUnload，也没有对应函数：钩子随 context 一起丢弃，引擎由
+  加载器 close。你唯一要做的是别起自己的定时器、别持有大对象。
+
+15.6  限制（都是硬限制）
+
+  · 只有一个 main.js，最大 1 MB。不能 require / import 别的文件，包内其它条目
+    会被忽略。
+  · 不能带 jar、dex、.so。要用第三方库就改走 DEX。
+  · 没有 Java 反射、没有 Class.forName、没有 Context、没有 Toast / 通知 / 服务。
+  · 没有 setTimeout / setInterval，没有事件循环。回调都是同步的，异步只能靠
+    主包派发事件。
+  · 单次回调超过 5 秒会在 logcat 记一条警告，但不会被打断。性能问题由插件作者
+    负责，卡住了就是卡住了。
+  · 数值只有双精度：超过 2^53 的整数会丢精度。
+
+15.7  常见坑
+
+  · 清单漏了 runtime = ultraf：报「缺少 plugin.dex」，跟 JS 无关。
+  · main.js 存成带 BOM 的 UTF-8：第一行被 BOM 污染，报语法错误。选「UTF-8 无 BOM」。
+  · QuickJS 支持 ES2020，let / 箭头函数 / 模板字符串都能用；Intl、WeakRef 这类
+    别用，内置对象只补到基础集。
+  · 在 fe.onFileLongClick 里往全局变量存 entry、指望下次还能用：不行，entry
+    每次都是新对象，用完即弃。
+  · showDialog 除了换行没有排版能力，几十行文本会很难看，长内容请自己拆短。
+
+15.8  到底选哪个
+
+  ┌──────────────────────────────┬───────────────┬──────────────┐
+  │ 你要做的事                    │ Ultraf        │ DEX          │
+  ├──────────────────────────────┼───────────────┼──────────────┤
+  │ 菜单加一项、弹个结果           │ 合适          │ 也行         │
+  │ 批量算哈希、按 MIME 分类       │ 合适          │ 也行         │
+  │ 读写文件内容                  │ 做不到        │ 可以         │
+  │ 带第三方库                    │ 做不到        │ 可以         │
+  │ 需要 root / 裸块              │ 禁止          │ 只能 .nfep   │
+  │ 逻辑超过 500 行、要分文件      │ 勉强，不建议   │ 推荐         │
+  └──────────────────────────────┴───────────────┴──────────────┘
+
+  经验值：脚本写到 300 行还没崩，就该考虑迁到 DEX 了。
+
+
+--------------------------------------------------------------------------------
+第 16 章  宿主版本变化（10.18 → 10.30）与对插件的影响
+--------------------------------------------------------------------------------
+
+16.1  接口层面的结论
+
+  没有变化。这三个接口的方法签名、常量、事件名、能力名与 10.17 一致：
+
+      FEPlugin              onLoad / onUnload / onDestroy
+      FEPluginContext       文件读写、四个注册钩子、showDialog、状态查询、
+                            subscribeEvent、calculateHash、getMime、log
+      FtjaoPluginContext    getRawBlockAccess / runRootCommand
+
+  因此 10.17 编译的插件不需要重编。清单里 min_fe_version 写 26H2Beta10.17
+  依然有效；写 26H2Beta10.30 只是禁止老版本加载，不会解锁任何新接口。
+
+16.2  宿主新增功能，插件能不能用
+
+  ┌────────────────────────────┬──────────────────────────────────────────────┐
+  │ 宿主新增（版本）            │ 插件侧                                          │
+  ├────────────────────────────┼──────────────────────────────────────────────┤
+  │ 压缩加密 / 包内增删（10.19）│ 不能。FEPluginContext 没有压缩接口。插件要改   │
+  │                            │ 压缩包只能自己按 zip 格式读写字节流             │
+  │ AES ZIP 标准写出（10.22）   │ 不能直接调 ZipAesWriter（未导出给插件）         │
+  │ SMB / SFTP / WebDAV（10.23）│ 不能。网络位置不暴露给插件                      │
+  │ DEX 041 / 差异导出（10.24） │ 不能。逆向能力只存在于主包界面                  │
+  │ SQLite 编辑器（10.24）      │ 不能。插件可以拿 InputStream 自己解析，但写回   │
+  │                            │ 要自己处理 SQLite 文件格式                      │
+  │ 侧边栏固定 / 回收站（10.25）│ 固定项由宿主管理；回收站没有插件 API，插件也   │
+  │                            │ 没有删除文件的接口                              │
+  │ 模组 jar 图标（10.26）      │ 不能。缩略图流水线只在宿主内部                  │
+  │ APK / 套装安装（10.27–10.30）│ 不能调起安装。插件没有 install 方法             │
+  │ 内置播放器（10.29）         │ 不能。插件无法让宿主播放某个文件                │
+  │ 自研 3D 预览（10.30）       │ 不能。3D 解析器是主包私有类                     │
+  └────────────────────────────┴──────────────────────────────────────────────┘
+
+  想要这些能力，只有两条路：一是等主包把接口补进 FEPluginContext（目前没有
+  计划），二是写 DEX 插件直接用 Android API 自己实现。第二条路拿不到 FE 的
+  界面与状态，只能做“纯文件层”的事。
+
+16.3  行为变化会影响插件观感的两处
+
+  1. 对话框层级（10.20 修复）
+     以前 ExplorerDialogHost 挂在全屏页之前，压缩包管理器 / 编辑器 / 终端一
+     铺上来，插件的 showDialog 就被压在底下，看起来像“没弹”。现在宿主把
+     对话框与插件弹窗统一移到最后绘制，任何页面下调用 showDialog 都可见。
+     如果你的插件以前为了绕开这个问题改成了写 infoBar 或 log，可以改回弹窗。
+
+  2. 新建标签页的语义（10.20 / 10.21）
+     宿主点「+」固定落在内部存储根目录，不再复制当前目录。插件调用
+     openDirectory(path) 仍然是“跳到指定目录”，不受这条影响；但不要假设
+     跳转后用户点「+」还在同一个目录。
+
+16.4  未变但容易踩的点（重申）
+
+  · 插件目录仍是 /sdcard/Android/media/com.explorer.apk/plugins，扫描规则
+    与后缀路由不变。
+  · 事件仍是 volume_mount / volume_unmount / file_selected / complete_copy /
+    app_ready 五个，没有新增事件。
+  · .fep 仍然禁止 4 项高危能力，能力校验发生在清单解析阶段，早于插件代码
+    执行。
+  · 插件崩溃仍然只影响自己；.nfep 仍是一崩全下。
+  · 主包 R8 之后私有类名会变，反射主包内部类一定失败；只能用本文列出的接口。
+
+16.5  给插件作者的兼容建议
+
+  · 清单里 min_fe_version 不要写未来版本，写你实际编译对照的版本即可。
+  · 不要依赖宿主界面结构（没有这种接口），也不要假设某个页面一定存在。
+  · 需要新能力时，先在插件管理页确认宿主版本，再决定是否降级实现；
+    不要用反射去“猜”主包有没有某个方法。
+
+
+================================================================================
+附录 A  示例插件完整源码（就是仓库 samples/plugin-dialog 里那个）
+================================================================================
+
+A.1  目录
+
+  samples/plugin-dialog/
+    manifest.fep
+    src/com/example/fedemo/hello/FEPlugin.java
+    pack.py
+    build.sh
+    弹窗示例.fep            ← 构建产物，可直接装
+
+A.2  manifest.fep
+
+  id = com.example.fedemo.hello
+  name = 弹窗示例
+  version = 1.0.0
+  min_fe_version = 26H2Beta10.13
+  author = mqpkol
+  license = MIT
+  description = 最小示例：加载时弹窗，并往文件右键菜单追加一项「示例：查看选中项」。
+  ftjao_required = false
+  capabilities = menu_hook,event_bus
+
+A.3  FEPlugin.java
+
+  package com.example.fedemo.hello;
+
+  import com.explorer.apk.core.FileEntry;
+  import com.explorer.apk.core.plugin.ContextMenu;
+  import com.explorer.apk.core.plugin.FEPluginContext;
+
+  import kotlin.Unit;
+
+  public final class FEPlugin implements com.explorer.apk.core.plugin.FEPlugin {
+
+      private FEPluginContext ctx;
+
+      @Override
+      public boolean onLoad(FEPluginContext context) {
+          this.ctx = context;
+          context.log("弹窗示例：onLoad 开始");
+
+          context.registerFileLongClickHook((entry, menu) -> {
+              menu.add("示例：查看选中项", false, () -> {
+                  showEntry(entry);
+                  return Unit.INSTANCE;
+              });
+              return Unit.INSTANCE;
+          });
+
+          context.subscribeEvent("app_ready", data -> {
+              if (ctx != null) ctx.log("弹窗示例：收到 app_ready");
+              return Unit.INSTANCE;
+          });
+
+          context.showDialog("插件加载成功",
+                  "「弹窗示例」已由 Yesterday 加载器载入。\n\n"
+                  + "现在长按任意文件或文件夹，右键菜单里会多出一项「示例：查看选中项」。");
+          return true;
+      }
+
+      private void showEntry(FileEntry entry) {
+          String mime;
+          try {
+              mime = ctx.getMime(entry);
+          } catch (Throwable t) {
+              mime = "（查询失败：" + t.getMessage() + "）";
+          }
+          String size = entry.isDirectory() ? "文件夹" : entry.getSize() + " 字节";
+          ctx.showDialog("示例：选中项信息",
+                  "名称：" + entry.getName() + "\n"
+                  + "路径：" + entry.getPath() + "\n"
+                  + "类型：" + size + "\n"
+                  + "MIME：" + mime);
+      }
+
+      @Override
+      public void onUnload() {
+          if (ctx != null) ctx.log("弹窗示例：onUnload");
+          ctx = null;
+      }
+
+      @Override
+      public void onDestroy() {
+          if (ctx != null) ctx.log("弹窗示例：onDestroy");
+      }
+  }
+
+A.4  build.sh
+
+  #!/usr/bin/env bash
+  set -euo pipefail
+  SDK="${ANDROID_SDK:?请先设置 ANDROID_SDK}"
+  FE_SRC="${FE_SRC:?请先设置 FE_SRC（FileExplorer 源码根目录）}"
+  BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)"
+  ANDROID_JAR="$(ls "$SDK"/platforms/android-*/android.jar | sort -V | tail -1)"
+  KOTLIN_STDLIB="$(find ~/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib \
+    -name 'kotlin-stdlib-*.jar' | sort -V | tail -1)"
+  APP_CLASSES="$FE_SRC/app/build/tmp/kotlin-classes/release"
+  [ -d "$APP_CLASSES" ] || { echo "缺少 $APP_CLASSES"; exit 1; }
+
+  OUT=build; rm -rf "$OUT"; mkdir -p "$OUT/classes"
+  javac -encoding UTF-8 -source 11 -target 11 \
+    -classpath "$ANDROID_JAR:$KOTLIN_STDLIB:$APP_CLASSES" \
+    -d "$OUT/classes" $(find src -name '*.java')
+  "$BT/d8" --release --min-api 26 --lib "$ANDROID_JAR" \
+    --output "$OUT" $(find "$OUT/classes" -name '*.class')
+  mv "$OUT/classes.dex" "$OUT/plugin.dex"
+  python3 pack.py "弹窗示例.fep" manifest.fep "$OUT/plugin.dex"
+
+A.5  预期效果
+
+  装进插件目录 → 插件管理页刷新 → 列表出现「弹窗示例 / 1.0.0 / Yesterday / 已加载」
+  → 屏幕弹出「插件加载成功」。
+  关闭对话框 → 长按任意文件 → 菜单底部多一项「示例：查看选中项」→ 点击弹出
+  文件名、路径、大小、MIME。
+  在插件管理页关掉开关 → 菜单项立刻消失。
+
+A.6  实测记录
+
+  构建产物：弹窗示例.fep 4,449 字节（manifest.fep 379 字节 + plugin.dex 4,028 字节）。
+  d8 输出为 dex 038 格式，min-api 26。
+  编译对照的 classpath 是主包 :app:compileReleaseKotlin 的产物，因此方法描述符与
+  真实接口一致；插件 dex 内的字符串已核对到 registerFileLongClickHook、showDialog。
+  未在真机上跑过加载流程——本机没有设备，这一步需要你自己验证。
+
+
+================================================================================
+附录 B  常用命令速查
+================================================================================
+
+  编译（Java）
+    javac -encoding UTF-8 -source 11 -target 11 \
+      -classpath "$ANDROID_JAR:$KOTLIN_STDLIB:$APP_CLASSES" \
+      -d out $(find src -name '*.java')
+
+  注册 classpath
+    APP_CLASSES=$FE_SRC/app/build/tmp/kotlin-classes/release
+
+  转 dex
+    "$BT/d8" --release --min-api 26 --lib "$ANDROID_JAR" \
+      --output out $(find out -name '*.class')
+    mv out/classes.dex out/plugin.dex
+
+  打包 / 解包
+    python3 pack.py 插件.fep manifest.fep out/plugin.dex
+    python3 pack.py --unpack 插件.fep /tmp/check
+
+  安装 / 查看
+    adb push 插件.fep /sdcard/Android/media/com.explorer.apk/plugins/
+    adb shell ls -l /sdcard/Android/media/com.explorer.apk/plugins/
+
+  日志
+    adb logcat -s FEPlugin
+
+================================================================================
+文档结束。有问题先看第 11 章，再回头看第 4、6、7 章。
+================================================================================
